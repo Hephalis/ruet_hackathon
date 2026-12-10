@@ -46,11 +46,18 @@ async def health():
     return {"status": "ok"}
 
 
+def _not_json(token):
+    raise ValueError(f"{token} is not valid JSON")
+
+
 @app.post("/decide")
 async def decide(request: Request):
     raw = await request.body()
     try:
-        ev = json.loads(raw)
+        ev = json.loads(raw, parse_constant=_not_json)  # NaN / Infinity are not JSON
+    except (ValueError, RecursionError):  # JSONDecodeError and UnicodeDecodeError are ValueErrors
+        return JSONResponse({"error": "MALFORMED_JSON"}, status_code=400)
+    try:
         validate_shape(ev)
         session = SESSIONS.get(ev["session_id"])
         if session is None:
@@ -58,8 +65,6 @@ async def decide(request: Request):
                 raise Invalid("UNKNOWN_SESSION")
             session = SESSIONS[ev["session_id"]] = Session(ev)
         status, body = await session.submit(ev)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        status, body = 400, {"error": "MALFORMED_JSON"}
     except Invalid as e:
         status, body = e.status, {"error": e.code}
     return JSONResponse(body, status_code=status)

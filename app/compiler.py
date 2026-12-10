@@ -14,14 +14,21 @@ import logging
 import os
 
 from .keywords import FEATURES
-from .parser import ParseError, parse_rule
+from .parser import parse_outcome, parse_rule
 from .rules import check_compiled
 
 log = logging.getLogger("compiler")
 
 MODEL = os.environ.get("NW_MODEL", "claude-opus-5-5")
 EFFORT = os.environ.get("NW_EFFORT", "low")
-BUDGET_S = float(os.environ.get("NW_COMPILE_BUDGET_S", "7.0"))
+# The whole request has 8 s.  One model call may take MODEL_BUDGET_S; the ruleset as a whole BUDGET_S.
+# Whatever is not back by then is answered by the deterministic parser, never by a 422.
+# Compiling runs under the night lock, so events queued behind a RULES_UPDATE wait for it too: keep it short.
+BUDGET_S = float(os.environ.get("NW_COMPILE_BUDGET_S", "5.0"))
+MODEL_BUDGET_S = max(0.1, min(BUDGET_S - 0.5, float(os.environ.get("NW_MODEL_BUDGET_S", "4.5"))))
+# NW_DEGRADE=0: a rule nobody can read fails the whole ruleset (422).  Default: that one rule is compiled
+# as "never matches" and the ruleset is still acknowledged (a 422 loses the ACK *and* every other rule).
+DEGRADE = os.environ.get("NW_DEGRADE", "1") != "0"
 
 
 class CompilationFailed(Exception):
@@ -114,6 +121,25 @@ Output: {{"when": {{"all": [{{"fact": "f.failed_logins_45m", "op": "gte", "value
 
 
 # --------------------------------------------------------------------------- compiler
+def _shape(c):
+    """Structure + operators + values of a condition, fact names left out."""
+    if "fact" in c:
+        return ("leaf", c.get("op"), None if c.get("op") == "is_missing"
+                else json.dumps(c.get("value"), sort_keys=True, ensure_ascii=False))
+    if "not" in c:
+        return ("not", _shape(c["not"]))
+    key = "all" if "all" in c else "any"
+    return (key, tuple(_shape(x) for x in c[key]))
+
+
+def _has_unparsed(c):
+    if "fact" in c:
+        return c["fact"] == "undefined.unparsed"
+    if "not" in c:
+        return _has_unparsed(c["not"])
+    return any(_has_unparsed(x) for x in c.get("all", c.get("any", [])))
+
+
 class RuleCompiler:
     def __init__(self):
         self.cache: dict[str, dict] = {}
@@ -128,7 +154,7 @@ class RuleCompiler:
     def _get_client(self):
         if self._client is None:
             import anthropic
-            self._client = anthropic.AsyncAnthropic(timeout=BUDGET_S - 0.5, max_retries=0)
+            self._client = anthropic.AsyncAnthropic(timeout=MODEL_BUDGET_S, max_retries=0)
         return self._client
 
     async def _call_model(self, text: str) -> dict:
@@ -155,31 +181,65 @@ class RuleCompiler:
     def _have_api_key() -> bool:
         return bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
 
+    # ---- deterministic path
+    @staticmethod
+    def _offline(text: str):
+        """Parser only (milliseconds, no network). Returns (rule | None, unsure, error)."""
+        try:
+            parsed, unsure = parse_rule(text)
+            check_compiled(parsed)
+            return parsed, unsure, None
+        except Exception as exc:  # noqa: BLE001  (ParseError, ValueError, KeyError, regex surprises)
+            return None, True, exc
+
+    @staticmethod
+    def _degraded(text: str, exc) -> dict:
+        """Last resort for a text nobody could read: a rule that never matches."""
+        if not DEGRADE:
+            raise CompilationFailed(str(exc))
+        log.error("UNREADABLE RULE compiled as never-matching (%s): %s", exc, text)
+        try:
+            then, stop = parse_outcome(text)
+        except Exception:  # noqa: BLE001
+            then, stop = {"decision": "APPROVE", "reason": "NONE", "freeze": False}, False
+        return {"when": {"any": []}, "then": then, "stop": stop}
+
+    @staticmethod
+    def _reconcile(text: str, parsed, model_rule: dict) -> dict:
+        """The parser reads structure, operators, values and the outcome words deterministically; the model
+        is only asked for help with naming facts.  If the two disagree on structure, keep the parser's."""
+        if parsed is None or _has_unparsed(parsed["when"]):
+            return model_rule
+        if _shape(parsed["when"]) != _shape(model_rule["when"]):
+            log.warning("model and parser disagree on structure; keeping parser for: %s", text[:120])
+            return parsed
+        return {"when": model_rule["when"], "then": parsed["then"], "stop": parsed["stop"]}
+
     async def compile_text(self, text: str) -> dict:
         if text in self.cache:
             return self.cache[text]
-        # 1. deterministic parser (no network, milliseconds)
-        parsed = None
-        try:
-            parsed, uncertain = parse_rule(text)
-            check_compiled(parsed)
-            if not uncertain or not self._have_api_key():
-                if uncertain:
-                    log.warning("parser unsure, no API key; using parser result for: %s", text[:80])
-                self.cache[text] = parsed
-                return parsed
-        except (ParseError, ValueError, KeyError) as exc:
-            log.warning("parser failed (%s) for: %s", exc, text[:80])
-            if not self._have_api_key():
-                raise CompilationFailed(str(exc)) from exc
-        # 2. Claude fallback, only when a key is configured
-        try:
-            return await self._compile_with_model(text)
-        except CompilationFailed:
-            if parsed is not None:
-                self.cache[text] = parsed
-                return parsed
-            raise
+        # 1. deterministic parser
+        parsed, unsure, err = self._offline(text)
+        if parsed is not None and not unsure:
+            self.cache[text] = parsed
+            return parsed
+        if err is not None:
+            log.warning("parser failed (%s) for: %s", err, text[:120])
+        # 2. Claude, only when a key is configured, and never longer than MODEL_BUDGET_S
+        if self._have_api_key():
+            try:
+                rule = await asyncio.wait_for(self._compile_with_model(text), MODEL_BUDGET_S)
+                rule = self._reconcile(text, parsed, rule)
+                self.cache[text] = rule
+                return rule
+            except Exception as exc:  # noqa: BLE001  (timeout, API error, bad JSON, refusal)
+                log.warning("model fallback failed (%r); using parser for: %s", exc, text[:120])
+        elif parsed is not None:
+            log.warning("parser unsure, no API key; using parser result for: %s", text[:120])
+        # 3. parser result (possibly with undefined facts), or a never-matching rule
+        rule = parsed if parsed is not None else self._degraded(text, err)
+        self.cache[text] = rule
+        return rule
 
     async def _compile_with_model(self, text: str) -> dict:
         if text in self._inflight:
@@ -188,7 +248,6 @@ class RuleCompiler:
         self._inflight[text] = fut
         try:
             rule = await self._call_model(text)
-            self.cache[text] = rule
             fut.set_result(rule)
             return rule
         except Exception as exc:  # noqa: BLE001
@@ -196,19 +255,39 @@ class RuleCompiler:
             fut.exception()  # mark retrieved
             raise CompilationFailed(str(exc)) from exc
         finally:
+            if not fut.done():
+                fut.cancel()
             self._inflight.pop(text, None)
 
     async def compile_ruleset(self, ruleset: dict) -> dict:
-        """Returns {"default":..., "rules":[compiled, sorted by (priority, id)]}."""
-        rules = ruleset.get("rules") or []
-        try:
-            compiled = await asyncio.wait_for(
-                asyncio.gather(*(self.compile_text(r["text"]) for r in rules)), BUDGET_S)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("ruleset %s failed to compile: %s", ruleset.get("version"), exc)
-            raise CompilationFailed(str(exc)) from exc
+        """Returns {"default":..., "rules":[compiled, sorted by (priority, id)]}.
+
+        Never waits longer than BUDGET_S: rules whose model call is still running by then are answered
+        by the parser. Raises CompilationFailed only when NW_DEGRADE=0 and a rule cannot be read."""
+        # A disabled rule is skipped completely (RL §1.2): it is not compiled, costs no model time,
+        # cannot fail the ruleset, and is not part of the live set.
+        rules = [r for r in (ruleset.get("rules") or []) if r.get("enabled") is not False]
+        tasks = [asyncio.ensure_future(self.compile_text(r["text"])) for r in rules]
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=BUDGET_S)
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         out = []
-        for src, body in zip(rules, compiled):
+        for src, t in zip(rules, tasks):
+            body = None
+            if not t.cancelled() and t.exception() is None:
+                body = t.result()
+            else:
+                why = "timeout" if t.cancelled() else repr(t.exception())
+                log.warning("ruleset %s: rule %s not compiled in time (%s); parser only",
+                            ruleset.get("version"), src.get("id"), why)
+                if not t.cancelled() and isinstance(t.exception(), CompilationFailed):
+                    raise t.exception()
+                parsed, _, err = self._offline(src["text"])
+                body = parsed if parsed is not None else self._degraded(src["text"], err)
+                self.cache[src["text"]] = body
             out.append({"id": src["id"], "priority": src["priority"],
                         "enabled": src["enabled"], **body})
         out.sort(key=lambda r: (r["priority"], r["id"]))  # str sort = codepoint order

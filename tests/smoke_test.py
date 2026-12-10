@@ -8,12 +8,14 @@ import json
 import os
 import random
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("NW_RULE_CACHE", os.path.join(HERE, "fixtures", "rule_cache.json"))
 
 import httpx  # noqa: E402
 
+from app.compiler import CompilationFailed, compiler  # noqa: E402
 from app.main import app  # noqa: E402
 
 CACHE = json.load(open(os.environ["NW_RULE_CACHE"], encoding="utf-8"))
@@ -175,12 +177,146 @@ async def night_capacity(c):
           decision="HOLD", balance_after=47000)
 
 
+# ---------------------------------------------------------------- extra edge cases
+def _rule(when, decision, reason, freeze=False, stop=False):
+    return {"when": when, "then": {"decision": decision, "reason": reason, "freeze": freeze}, "stop": stop}
+
+
+def _amt(n):
+    return {"fact": "event.amount", "op": "gte", "value": n}
+
+
+# Pre-compiled test rules (the English is irrelevant here: these tests are about the pipeline).
+compiler.cache.update({
+    "TEST M1": _rule(_amt(100), "APPROVE", "NONE"),
+    "TEST M2": _rule(_amt(200), "HOLD", "MULE_ACTIVITY"),
+    "TEST M3": _rule(_amt(300), "DECLINE", "ACCOUNT_TAKEOVER"),
+    "TEST M4": _rule(_amt(400), "DECLINE", "MULE_ACTIVITY", freeze=True, stop=True),
+    "TEST M5": _rule(_amt(100), "HOLD", "CARD_TESTING"),
+    "TEST CF": _rule({"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True},
+                     "DECLINE", "SOCIAL_ENGINEERING_SCAM", stop=True),
+    "TEST H1000": _rule(_amt(1000), "HOLD", "MULE_ACTIVITY"),
+})
+_compile_text = compiler.compile_text
+
+
+async def _compile_text_or_fail(text):
+    if text.startswith("TEST-FAIL"):
+        raise CompilationFailed("test")
+    return await _compile_text(text)
+
+
+compiler.compile_text = _compile_text_or_fail
+
+
+def start(sid, accounts, rules, cap=10):
+    return ev(sid, 1, "SESSION_START", ts("22:00"), config={
+        "night_start": ts("22:00"), "night_end": ts("06:00", 11), "hold_capacity_per_hour": cap,
+        "gap_timeout_ms": 1500,
+        "accounts": [{"account_id": a, "customer_id": c, "balance": b} for a, c, b in accounts],
+        "rules": rules})
+
+
+async def night_gaps(c):
+    """Several lost events in front of parked requests: ONE gap timeout, not one per hole."""
+    S = "T-GAP"
+    await post(c, start(S, [("A-1", "C-1", 10000)], ruleset("R-0", [])))
+    pay = lambda seq, amount: transfer(S, seq, ts(f"22:{seq:02d}"), "A-1", "C-1", amount, "X-1",  # noqa: E731
+                                       first_seen="2026-01-01")
+    swap = lambda seq: ev(S, seq, "SIM_SWAP", ts(f"22:{seq:02d}"), customer=cust("C-1"))  # noqa: E731
+    t0 = time.monotonic()
+    # seqs 2, 3, 4 and 6 never arrive; 7 and 5 arrive together
+    r7, r5 = await asyncio.gather(post(c, pay(7, 2000)), post(c, pay(5, 1000)))
+    took = time.monotonic() - t0
+    check("gaps: seq 5 answered after three lost events", r5, decision="APPROVE", balance_after=9000)
+    check("gaps: seq 7 answered behind a second hole", r7, decision="APPROVE", balance_after=7000)
+    check(f"gaps: every hole given up after one gap timeout ({took:.2f}s)",
+          (200, {"ok": 1.4 < took < 2.6}), ok=True)
+    for seq in (2, 3, 4, 6):
+        check(f"gaps: late copy of lost seq {seq}", await post(c, swap(seq)), 409, error="STALE_SEQ")
+    check("gaps: duplicate of 5 still gets its first answer", await post(c, pay(5, 1000)),
+          decision="APPROVE", balance_after=9000)
+    # a wave with stagger: 9 first, 8 a little later -> nothing is given up
+    t9 = asyncio.create_task(post(c, swap(9)))
+    await asyncio.sleep(0.3)
+    check("gaps: seq 8 arriving 0.3 s after 9 is not stale", await post(c, swap(8)), decision="ACK")
+    check("gaps: seq 9 answered after 8", await t9, decision="ACK")
+
+
+async def night_multi(c):
+    """Several matched rules: most severe decision, reasons of all matched rules in order."""
+    S = "T-MULTI"
+    await post(c, start(S, [("A-1", "C-1", 100000)], ruleset("R-M", [
+        ("M5", 5, "TEST M5"), ("M4", 4, "TEST M4"), ("M3", 3, "TEST M3"),
+        ("M2", 2, "TEST M2"), ("M1", 1, "TEST M1")])))
+    pay = lambda seq, amount: transfer(S, seq, ts(f"22:{seq:02d}"), "A-1", "C-1", amount, "X-1")  # noqa: E731
+    check("multi: APPROVE + HOLD -> HOLD, NONE not listed", await post(c, pay(2, 150)),
+          decision="HOLD", reason_codes=["CARD_TESTING"], matched_rules=["M1", "M5"], actions=[],
+          balance_after=99850)
+    check("multi: two HOLDs, reasons in evaluation order", await post(c, pay(3, 250)),
+          decision="HOLD", reason_codes=["MULE_ACTIVITY", "CARD_TESTING"],
+          matched_rules=["M1", "M2", "M5"], balance_after=99600)
+    check("multi: DECLINE beats HOLD, no freeze flag -> no action", await post(c, pay(4, 350)),
+          decision="DECLINE", reason_codes=["MULE_ACTIVITY", "ACCOUNT_TAKEOVER", "CARD_TESTING"],
+          matched_rules=["M1", "M2", "M3", "M5"], actions=[], balance_after=99600)
+    check("multi: any matched DECLINE rule with freeze -> FREEZE; stop ends evaluation; reasons de-duplicated",
+          await post(c, pay(5, 450)),
+          decision="DECLINE", reason_codes=["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"],
+          matched_rules=["M1", "M2", "M3", "M4"], actions=[{"type": "FREEZE", "account_id": "A-1"}],
+          balance_after=99600)
+    check("multi: frozen account declines before rules", await post(c, pay(6, 50)),
+          decision="DECLINE", reason_codes=["ACCOUNT_FROZEN"], matched_rules=[], actions=[], balance_after=99600)
+    check("multi: salary still lands on the frozen account",
+          await post(c, ev(S, 7, "SALARY_CREDIT", ts("22:07"), customer=cust("C-1"), account_id="A-1",
+                           amount=1000, source="ACME")),
+          decision="APPROVE", reason_codes=["NONE"], matched_rules=[], actions=[], balance_after=100600)
+
+
+async def night_verdicts(c):
+    """Verdicts on INTERNAL holds, confirmed-fraud payees, a failed RULES_UPDATE."""
+    S = "T-VERD"
+    await post(c, start(S, [("A-1", "C-1", 10000), ("A-2", "C-2", 0), ("A-3", "C-3", 5000)],
+                        ruleset("R-V", [("CF", 1, "TEST CF"), ("H", 2, "TEST H1000")])))
+    internal = lambda seq, amount: transfer(S, seq, ts(f"22:{seq:02d}"), "A-1", "C-1", amount, "A-2",  # noqa: E731
+                                            rail="INTERNAL")
+    verdict = lambda seq, ref, v: ev(S, seq, "ANALYST_VERDICT", ts(f"22:{seq:02d}"), ref_seq=ref,  # noqa: E731
+                                     verdict=v)
+    check("verdict: internal hold reserves", await post(c, internal(2, 3000)), decision="HOLD",
+          balance_after=7000, facts={"counterparty.confirmed_fraud": False})
+    check("verdict: second internal hold", await post(c, internal(3, 2000)), decision="HOLD", balance_after=5000)
+    check("verdict: LEGIT is a plain ACK", await post(c, verdict(4, 2, "LEGIT")),
+          decision="ACK", reason_codes=["NONE"], matched_rules=[], actions=[])
+    check("verdict: repeated LEGIT", await post(c, verdict(5, 2, "LEGIT")), decision="ACK")
+    check("verdict: FRAUD releases the other hold", await post(c, verdict(6, 3, "FRAUD")), decision="ACK")
+    check("verdict: on a seq still in the future", await post(c, verdict(7, 99, "FRAUD")), decision="ACK")
+    check("verdict: receiver credited once (LEGIT only)",
+          await post(c, transfer(S, 8, ts("22:08"), "A-2", "C-2", 500, "X-9")),
+          decision="APPROVE", reason_codes=["NONE"], balance_after=2500)
+    check("verdict: sender got the FRAUD hold back; payee is now confirmed fraud",
+          await post(c, internal(9, 100)), decision="DECLINE", reason_codes=["SOCIAL_ENGINEERING_SCAM"],
+          matched_rules=["CF"], actions=[], balance_after=7000, facts={"counterparty.confirmed_fraud": True})
+    bad = ev(S, 10, "RULES_UPDATE", ts("22:10"), rules=ruleset("R-BAD", [("Z", 1, "TEST-FAIL gibberish")]))
+    check("422: failed RULES_UPDATE", await post(c, bad), 422, error="COMPILATION_FAILED")
+    check("422: its duplicate gets the same 422", await post(c, bad), 422, error="COMPILATION_FAILED")
+    check("422: it took its turn and the previous ruleset stays in force",
+          await post(c, transfer(S, 11, ts("22:11"), "A-3", "C-3", 1500, "X-1")),
+          decision="HOLD", reason_codes=["MULE_ACTIVITY"], matched_rules=["H"], balance_after=3500)
+
+
+async def bad_bodies(c):
+    for label, raw in (("NaN literal", b'{"session_id": "T-MAIN", "seq": 50, "amount": NaN}'),
+                       ("JSON array", b"[1, 2]"), ("JSON null", b"null"), ("empty body", b""),
+                       ("invalid utf-8", b'{"session_id": "\xff"}')):
+        check(f"malformed: {label}", await post(c, None, raw=raw), 400, error="MALFORMED_JSON")
+
+
 async def main():
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://t", timeout=10) as c:
         r = await c.get("/health")
         check("health", (r.status_code, {"s": r.json().get("status")}), s="ok")
-        await asyncio.gather(night_main(c), night_rush(c), night_capacity(c))  # nights run concurrently
+        await asyncio.gather(night_main(c), night_rush(c), night_capacity(c), night_gaps(c),
+                             night_multi(c), night_verdicts(c), bad_bodies(c))  # nights run concurrently
     print(f"\n{'ALL PASSED' if not FAILS else f'{len(FAILS)} FAILED'}")
     sys.exit(1 if FAILS else 0)
 
