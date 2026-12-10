@@ -111,6 +111,22 @@ async def main():
     json.dump({"spent_usd": 18.99, "calls": 7}, open(path, "w"))
     led = G.SpendLedger(path, 19.0)
     check("spend total survives a restart", led.spent == 18.99 and not led.try_reserve(0.05))
+    # a call in flight is already on disk: a process killed in mid-call restarts with it counted
+    path = os.path.join(tempfile.mkdtemp(), "s.json")
+    led = G.SpendLedger(path, 19.0)
+    check("reservation is written before the call", led.try_reserve(0.18) and G.SpendLedger(path, 19.0).spent == 0.18)
+    led.settle(0.18, 0.01)
+    check("settling replaces the reservation on disk", G.SpendLedger(path, 19.0).spent == 0.01)
+    G.ledger = G.SpendLedger(os.path.join(tempfile.mkdtemp(), "missing-dir", "s.json"), 19.0)
+    rc3 = C_.RuleCompiler()
+    fake3 = FakeMessages(GOOD)
+    rc3._client = SimpleNamespace(messages=fake3)
+    got = await rc3.compile_text(UNSURE)
+    check("ledger that cannot be written: no call made", not fake3.calls and got["then"] == PARSER_OUTCOME
+          and G.ledger.reserved == 0)
+    path = os.path.join(tempfile.mkdtemp(), "s.json")
+    open(path, "w").write("{not json")
+    check("unreadable ledger does not reset the total", not G.SpendLedger(path, 19.0).try_reserve(0.01))
 
     # 5. a timeout is charged at the worst case
     old = C_.MODEL_BUDGET_S
@@ -123,6 +139,8 @@ async def main():
 
     # 6. rate limits
     rc, fake = fresh(GOOD)
+    saved_min = G.MAX_PER_MIN
+    G.MAX_PER_MIN = 1000  # isolate the per-night limit
     G.current_night.set("S-abuse")
     texts = [UNSURE.replace("50000", str(50000 + i)) for i in range(G.MAX_PER_NIGHT + 3)]
     for t in texts:
@@ -130,12 +148,50 @@ async def main():
     check("per-night limit", len(fake.calls) == G.MAX_PER_NIGHT)
     G.current_night.set(None)
     rc, fake = fresh(GOOD)
+    G.current_client.set("203.0.113.9")
+    for i in range(G.MAX_PER_CLIENT_HOUR + 4):
+        G.current_night.set(f"S-{i}")  # a fresh night each time: only the client limit applies
+        await rc.compile_text(UNSURE.replace("50000", str(70000 + i)))
+    check("per-client limit across many nights", len(fake.calls) == G.MAX_PER_CLIENT_HOUR)
+    G.current_client.set(None)
+    G.current_night.set(None)
+    G.MAX_PER_MIN = saved_min
+    rc, fake = fresh(GOOD)
     for i in range(G.MAX_PER_MIN + 5):
         await rc.compile_text(UNSURE.replace("50000", str(60000 + i)))
     check("per-minute limit", len(fake.calls) == G.MAX_PER_MIN)
     rc, fake = fresh(GOOD)
     await rc.compile_text(UNSURE + " " + "x" * G.MAX_TEXT_CHARS)
     check("oversized text never reaches the model", not fake.calls)
+    rc, fake = fresh(GOOD)
+    await rc.compile_text(UNSURE + " \ud800")
+    check("unsendable text (lone surrogate) costs nothing", not fake.calls and G.ledger.spent == 0
+          and not G.limiter.minute)
+
+    # 6b. a model answer that drops a clause of the text is not trusted
+    dropped = {"when": {"all": GOOD["when"]["all"][:2]}, "then": GOOD["then"], "stop": True}
+    rc, fake = fresh(dropped)
+    got = await rc.compile_text(UNSURE)
+    check("answer missing a said value (RTGS) is rejected", got["when"] != dropped["when"])
+
+    # 6c. a parser-only result chosen because the model failed is not kept forever
+    rc, fake = fresh(GOOD, cap=0.01)
+    first = await rc.compile_text(UNSURE)
+    G.ledger = G.SpendLedger(os.path.join(tempfile.mkdtemp(), "s2.json"), 19.0)
+    again = await rc.compile_text(UNSURE)
+    check("refused compile reused while provisional", again == first and not fake.calls)
+    rc._provisional[UNSURE] = (first, 0.0)  # pretend it is old
+    later = await rc.compile_text(UNSURE)
+    check("provisional compile expires and the model is asked again", later["when"] == GOOD["when"] and fake.calls)
+
+    # 6d. a huge text is not parsed at all and never matches
+    import time as _t
+    rc, fake = fresh(GOOD)
+    huge = UNSURE + " and" * 50000
+    t0 = _t.monotonic()
+    got = await rc.compile_text(huge)
+    check("huge text: never-matching, no model call, fast",
+          got["when"] == {"any": []} and not fake.calls and _t.monotonic() - t0 < 0.5)
 
     # 7. stop reasons other than end_turn are not trusted
     rc, fake = fresh(GOOD, stop="max_tokens")

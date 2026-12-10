@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 
 from . import llm_guard as guard
 from .keywords import BUILTINS, EVENT_FIELDS, FEATURES
@@ -31,6 +32,12 @@ BUDGET_S = float(os.environ.get("NW_COMPILE_BUDGET_S", "6.0"))
 MODEL_BUDGET_S = max(0.1, min(BUDGET_S - 0.5, float(os.environ.get("NW_MODEL_BUDGET_S", "5.5"))))
 MAX_TOKENS = int(os.environ.get("NW_MODEL_MAX_TOKENS", "3000"))
 KNOWN_FACTS = set(EVENT_FIELDS) | set(BUILTINS) | set(FEATURES)
+# Real rule texts are a few hundred characters. Anything far longer is not parsed at all (parse time grows
+# with length and runs on the event loop); it compiles to a rule that never matches.
+MAX_PARSE_CHARS = int(os.environ.get("NW_MAX_RULE_CHARS", "4000"))
+# A parser-only result chosen because the model was refused, failed or timed out is kept only this long,
+# so nobody can pin a weak compile of a text by sending it while the limits are saturated.
+PROVISIONAL_S = float(os.environ.get("NW_PROVISIONAL_S", "600"))
 # NW_DEGRADE=0: a rule nobody can read fails the whole ruleset (422).  Default: that one rule is compiled
 # as "never matches" and the ruleset is still acknowledged (a 422 loses the ACK *and* every other rule).
 DEGRADE = os.environ.get("NW_DEGRADE", "1") != "0"
@@ -169,6 +176,7 @@ class RuleCompiler:
         self._inflight: dict[str, asyncio.Future] = {}
         self._client = None
         self._sem = asyncio.Semaphore(guard.MAX_CONCURRENT)
+        self._provisional: dict[str, tuple] = {}
         path = os.environ.get("NW_RULE_CACHE")
         if path and os.path.exists(path):
             with open(path, encoding="utf-8") as fh:
@@ -186,7 +194,12 @@ class RuleCompiler:
         night = guard.current_night.get()
         if len(text) > guard.MAX_TEXT_CHARS:
             raise CompilationFailed("rule text too long for the model")
-        refused = guard.limiter.refuse(night)
+        try:
+            text.encode("utf-8")  # a lone surrogate cannot be sent; refuse before anything is reserved
+        except UnicodeEncodeError:
+            raise CompilationFailed("rule text is not valid Unicode") from None
+        client = guard.current_client.get()
+        refused = guard.limiter.refuse(night, client)
         if refused:
             raise CompilationFailed(refused)
         # JSON-escape the text and hide "<" so it cannot close the tag around it.
@@ -195,7 +208,7 @@ class RuleCompiler:
         reserve = guard.worst_case(MODEL, len(SYSTEM_PROMPT) + len(user), MAX_TOKENS)
         if not guard.ledger.try_reserve(reserve):
             raise CompilationFailed("model spend cap reached")
-        guard.limiter.record(night)
+        guard.limiter.record(night, client)
         actual = reserve  # charged in full unless the API reports what was used
         try:
             async with self._sem:
@@ -240,8 +253,10 @@ class RuleCompiler:
         """Last resort for a text nobody could read: a rule that never matches."""
         if not DEGRADE:
             raise CompilationFailed(str(exc))
-        log.error("UNREADABLE RULE compiled as never-matching (%s): %s", exc, text)
+        log.error("UNREADABLE RULE compiled as never-matching (%s): %s", exc, text[:300])
         try:
+            if len(text) > MAX_PARSE_CHARS:
+                raise ValueError("too long to read")
             then, stop = parse_outcome(text)
         except Exception:  # noqa: BLE001
             then, stop = {"decision": "APPROVE", "reason": "NONE", "freeze": False}, False
@@ -275,6 +290,13 @@ class RuleCompiler:
     async def compile_text(self, text: str) -> dict:
         if text in self.cache:
             return self.cache[text]
+        hit = self._provisional.get(text)
+        if hit and time.monotonic() - hit[1] < PROVISIONAL_S:
+            return hit[0]
+        if len(text) > MAX_PARSE_CHARS:
+            rule = self._degraded(text, f"rule text longer than {MAX_PARSE_CHARS} characters")
+            self.cache[text] = rule
+            return rule
         # 1. deterministic parser
         parsed, unsure, err = self._offline(text)
         if parsed is not None and not unsure:
@@ -295,8 +317,16 @@ class RuleCompiler:
             log.warning("parser unsure, no API key; using parser result for: %s", text[:120])
         # 3. parser result (possibly with undefined facts), or a never-matching rule
         rule = parsed if parsed is not None else self._degraded(text, err)
-        self.cache[text] = rule
+        if self._have_api_key():
+            self._remember_provisional(text, rule)  # the model may do better later
+        else:
+            self.cache[text] = rule
         return rule
+
+    def _remember_provisional(self, text: str, rule: dict):
+        if len(self._provisional) > 5000:
+            self._provisional.clear()
+        self._provisional[text] = (rule, time.monotonic())
 
     async def _compile_with_model(self, text: str) -> dict:
         if text in self._inflight:
@@ -344,7 +374,7 @@ class RuleCompiler:
                     raise t.exception()
                 parsed, _, err = self._offline(src["text"])
                 body = parsed if parsed is not None else self._degraded(src["text"], err)
-                self.cache[src["text"]] = body
+                self._remember_provisional(src["text"], body)
             out.append({"id": src["id"], "priority": src["priority"],
                         "enabled": src["enabled"], **body})
         out.sort(key=lambda r: (r["priority"], r["id"]))  # str sort = codepoint order

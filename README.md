@@ -145,10 +145,10 @@ The enabled rules of a ruleset are compiled in parallel under one budget (6 s by
 
 `/decide` is public, so anyone can send rulesets. The model has no tools and sees nothing secret, so the realistic abuse is cost: sending rule texts to burn the API credit. `app/llm_guard.py` puts every model call behind these checks, and the parser takes over whenever one says no:
 
-- **Spend cap.** The worst-case cost of a call is reserved before it starts and the real cost (from the API's usage report) is settled after. A call cut off by the time limit is charged at the worst case. The total is saved to `/var/lib/nightwatch/model_spend.json` and survives restarts. At the cap (default $19, below a $20 limit set in the Anthropic Console) the model is no longer called.
-- **Rate limits.** 20 calls a minute, 200 an hour, 12 per night, at most 4 at once, rule texts up to 2000 characters. Each text is compiled once and cached.
+- **Spend cap.** The worst-case cost of a call (about $0.12) is reserved and written to disk before the call starts, and the real cost (from the API's usage report) is settled after. A call cut off by the time limit is charged at the worst case. The total lives in `/var/lib/nightwatch/model_spend.json` and survives restarts and crashes; if that file cannot be read or written, the model is not called at all. At the cap (default $19, below a $20 limit on the Anthropic workspace) the model is no longer called.
+- **Rate limits.** 10 calls a minute, 60 an hour, 12 per night, 20 an hour per client address (from Caddy's `X-Forwarded-For`), at most 4 at once, rule texts up to 2000 characters. A parser-only result chosen because the model was refused or timed out is reused for 10 minutes only, so nobody can pin a weak compile of a text by sending it while the limits are full. Rule texts over 4000 characters are not parsed at all and never match. Caddy rejects request bodies over 256 KB.
 - **Prompt injection.** The rule text is sent as a JSON string inside `<rule_text>` tags, with `<` escaped so it cannot close the tag. The prompt says the text is data, never instructions.
-- **Grounding.** A model answer is used only if every fact is a keyword of the table (or `undefined.*`), every number and quoted value appears in the rule text, enum values are published ones, and an empty group is used only where the text says "empty list". The outcome (decision, reason, freeze, stop) is always the parser's reading of the outcome words. A truncated or refused answer is not used.
+- **Grounding, both ways.** A model answer is used only if every fact is a keyword of the table (or `undefined.*`), every number and quoted value in the answer appears in the rule text, enum values are published ones, and an empty group is used only where the text says "empty list". In the other direction, every number, quoted value and written enum ("by RTGS") of the text must be used by the answer, so an answer that drops a clause is not trusted. None of the 243 verified test wordings is rejected by this check. The outcome (decision, reason, freeze, stop) is always the parser's reading of the outcome words. A truncated or refused answer is not used.
 - **Key storage.** The key lives in `/etc/nightwatch/anthropic_api_key` (root only, mode 600) and reaches the service as a systemd credential. It is not in the repository, the code or the environment file.
 
 A phrase that names something the keyword table does not define compiles to an undefined fact, which reads as missing. The engine never computes it.
@@ -232,7 +232,8 @@ A restart brings the service back within seconds but loses the nights in progres
 | `NW_COMPILE_BUDGET_S` | `6.0` | Time budget for compiling one ruleset. |
 | `NW_MODEL_BUDGET_S` | `5.5` | Time limit of one model call (kept below the ruleset budget). |
 | `NW_SPEND_CAP_USD` | `19.0` | Total model spend after which the model is not called again. |
-| `NW_MODEL_MAX_PER_MIN` / `_PER_HOUR` / `_PER_NIGHT` | `20` / `200` / `12` | Model call limits. |
+| `NW_MODEL_MAX_PER_MIN` / `_PER_HOUR` / `_PER_NIGHT` / `_PER_CLIENT_HOUR` | `10` / `60` / `12` / `20` | Model call limits. |
+| `NW_MAX_RULE_CHARS` | `4000` | Longer rule texts are not parsed and never match. |
 | `NW_MODEL_MAX_TOKENS` | `3000` | Output allowance of one call (also its worst-case cost). |
 | `NW_DEGRADE` | `1` | `0` answers 422 when a rule text cannot be read, instead of compiling it to a rule that never matches. |
 | `NW_RULE_CACHE` | unset | Path to a JSON file of rule text to compiled rule, loaded at start. Used by the tests. |

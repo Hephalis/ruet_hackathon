@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from . import llm_guard as guard
 from .session import Session
 from .validation import Invalid, validate_shape
 
@@ -62,6 +63,9 @@ def _not_json(token):
 
 @app.post("/decide")
 async def decide(request: Request):
+    # Caddy replaces any client-sent X-Forwarded-For with the real address; used only for model-call limits.
+    fwd = request.headers.get("x-forwarded-for", "")
+    guard.current_client.set(fwd.split(",")[0].strip() or (request.client.host if request.client else None))
     raw = await request.body()
     try:
         ev = json.loads(raw, parse_constant=_not_json)  # NaN / Infinity are not JSON
