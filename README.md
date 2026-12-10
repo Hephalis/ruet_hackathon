@@ -19,6 +19,26 @@ Live service: **https://ruethackathon.hephalis.com** (`GET /health`, `POST /deci
 
 The production-banking view (how this maps to a real bank, latency budget, durable storage) is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Tech stack
+
+- Python 3.14 (3.11 or newer works), FastAPI, uvicorn. One process, one worker, all night state in memory.
+- Anthropic Python SDK for the optional rule-compiler fallback (`claude-opus-5-5`).
+- httpx for the test clients.
+- Caddy 2 with Let's Encrypt for HTTPS, systemd for process supervision, Ubuntu 26.04 on an Oracle Cloud VM.
+
+## AI tools used
+
+The rulebook asks every team to list its AI tools. We used:
+
+- **Claude Code** (Anthropic) as an AI coding assistant during the event. The main session ran on Claude Opus 5.5. Claude Fable 5.2 ran the review agents (pipeline, facts and features, parser stress tests, grader simulator, security review of the model fallback). Claude Haiku 5.5 handled a small repository admin task. Every change was reviewed, tested against the spec and the Night 0 replay, and deployed by the team, and each member can walk through the code.
+- **Claude API at runtime**: `claude-opus-5-5` is called only when the deterministic parser is unsure about a rule text, behind the guards described in "Guards on the model fallback". The parser alone handles every rule text it is sure about.
+
+## Credits
+
+- [FastAPI](https://fastapi.tiangolo.com), [Uvicorn](https://www.uvicorn.org), [HTTPX](https://www.python-httpx.org), [Anthropic Python SDK](https://github.com/anthropics/anthropic-sdk-python): open-source libraries used by the service and the tests.
+- [Caddy](https://caddyserver.com) and [Let's Encrypt](https://letsencrypt.org) for HTTPS.
+- The problem statement, rule language, keyword table and the Night 0 practice night (`tests/fixtures/Night_Watch_Night_0.json`) are by the RUET CSE Fest 2K27 Byte City organisers.
+
 ## Quick start
 
 ```
