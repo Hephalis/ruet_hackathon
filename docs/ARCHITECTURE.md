@@ -206,3 +206,54 @@ This is acceptable for a contest night but not for a bank.
 - No fraud checks beyond the rule text, no model score and no list of the engine's own. The contest forbids them.
 - No authentication, no ISO 8583 adapter, no durable store. Sections 4, 5 and 7 describe where they would attach.
 - No real customer data. All events in the contest are synthetic.
+
+## 9. Issuer, acquirer and NPSB: where this engine sits
+
+Not built. This section places the engine in Bangladesh's payment flow.
+
+Take a City Bank customer who uses a City Bank card at a BRAC Bank ATM or POS terminal.
+
+- **Issuer:** City Bank. It issued the card and holds the account, so it decides whether the money may leave. Fraud detection for the customer runs here.
+- **Acquirer:** BRAC Bank. It owns the terminal or the merchant relationship. It forwards the request and can screen its own terminals and merchants, but it does not decide on the customer's debit.
+- **Switch:** NPSB (National Payment Switch Bangladesh, run by Bangladesh Bank) routes the request from the acquirer to the issuer and the answer back.
+
+An interbank transfer over NPSB works the same way. The sending bank (City Bank) checks the debit before it leaves, which is this engine's job. The receiving bank (BRAC Bank) watches incoming credits for mule patterns. The features `f.cp_senders_30m`, `f.payers_60m` and `f.senders_to_cp_60m` (many senders paying one account) are that check.
+
+Night Watch is the issuer-side engine: approve, hold or decline on money leaving the customer's account, and always credit money coming in (Problem Statement §10.1).
+
+### The ISO 8583 path
+
+Card and NPSB traffic travels as ISO 8583 messages. An adapter at the issuer would sit between the switch interface and the engine:
+
+1. The acquirer sends an authorisation or financial request (MTI 0100 or 0200; 2100 or 2200 in the 2003 edition) through NPSB.
+2. The adapter maps the message to a `CARD_TXN` event:
+
+| ISO 8583 data element | Event field |
+|---|---|
+| DE2 primary account number (tokenised) | `card_id`, and through the card the account and customer |
+| DE4 transaction amount, DE49 currency | `amount` (in Taka) |
+| DE7 transmission date and time, DE12/DE13 local time and date | `ts` |
+| DE18 merchant category code | `merchant.category` |
+| DE22 POS entry mode | `entry_mode` (ONLINE or POS) |
+| DE42 card acceptor ID, DE43 name and location | `merchant.id`, `merchant.country` |
+| DE32 acquiring institution ID | the acquirer, for acquirer-level rules |
+| DE11 STAN, DE37 retrieval reference number | message identity, used for duplicate detection |
+
+3. The engine decides in about a millisecond (section 6).
+4. The adapter answers with the matching response (0110 or 0210) and the decision in DE39 (section 5).
+
+Duplicate and retried messages from the switch map to the engine's idempotency: same identity, same answer. Reversals (MTI 0400 and 0420) are not modelled in the contest and would need their own event type.
+
+## 10. Production roadmap from the team's design board
+
+Not built. These are the pieces a bank deployment would add around the engine, in the order the data flows.
+
+1. **Event stream.** The core banking system, the NPSB interface and the digital channels publish every event to Kafka, partitioned by account. Ordering per account comes from the partition, so the night-wide gap wait of the contest (section 6) goes away.
+2. **Lakehouse as the single source of truth.** An ETL or streaming job writes every event and decision to open table-format tables (Apache Iceberg or Delta Lake) on object storage. ACID commits keep balances and history consistent. Time travel lets an auditor replay any past decision. This is where 20 to 40 TB of transaction history would live.
+3. **Customer profile store.** A customer-centric key-value store holds precomputed features per customer, account, card and device: 30- and 90-day spend, usual hours, usual payees, usual devices. It is updated on every transaction and rebuilt from the lakehouse, so the engine reads a profile in under a millisecond. The engine already reads facts by name, so each profile value becomes one more keyword.
+4. **Watch lists.** The Bangladesh Bank red list, sanctions lists and the bank's own block lists, matched on names with full-text and fuzzy search (for example OpenSearch). A hit reaches the engine as a fact ("sanction hit") that a desk rule declines on. Section 2 shows today's exact-match version.
+5. **AI pattern detection.** A model trained on the lakehouse history scores each transaction against the customer's profile. The score enters as a fact that a rule compares with a threshold, so every decision is still explained by a rule id. Retraining uses labelled outcomes: analyst verdicts and confirmed fraud.
+6. **Data classification.** Personal data in the lakehouse is tagged and masked, so analysts and models see only what they need.
+7. **Static rules.** Bangladesh Bank limits and the bank's own rules stay desk rules in the existing language (section 2), versioned and activated at a sequence point.
+
+The contest version keeps one night's history in memory and computes each feature by scanning it. Items 1 to 3 replace that with durable, indexed storage. Items 4 and 5 add new facts. The rule language and the decision pipeline stay the same.

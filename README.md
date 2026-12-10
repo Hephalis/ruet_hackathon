@@ -18,6 +18,8 @@ Live service: **https://ruethackathon.hephalis.com** (`GET /health`, `POST /deci
 
 The production-banking view (how this maps to a real bank, latency budget, durable storage) is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) sections 9 and 10 cover where the engine sits in Bangladesh's payment flow (issuer, acquirer, NPSB, ISO 8583) and the production roadmap: Kafka, a lakehouse as the single source of truth, a customer profile store, watch-list search and AI pattern detection. None of that is built.
+
 ## How we built it
 
 All work happened on 10 December 2026, inside the contest window (times are BST). The commit history follows the same steps.
