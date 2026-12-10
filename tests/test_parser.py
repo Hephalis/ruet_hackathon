@@ -633,7 +633,7 @@ def compiler_tests():
                         "then": OUT("HOLD", "MULE_ACTIVITY"), "stop": False}
             rc._call_model = flat
             got = await rc.compile_text(unsure)
-            check("model with another structure is ignored", got["when"]["fact"].startswith("undefined"))
+            check("ungrounded model answer (number not in text) is ignored", got["when"]["fact"].startswith("undefined"))
             rc = C_.RuleCompiler()
 
             async def same(text):
@@ -649,7 +649,7 @@ def compiler_tests():
             rc._call_model = boom
             got = await rc.compile_text(ok_text)
             check("sure parse never calls the model", got["when"] == L("event.amount", "gte", 5) and not calls)
-            check("default budgets fit the 8 s limit", C_.BUDGET_S <= 5.0 and C_.MODEL_BUDGET_S < C_.BUDGET_S)
+            check("default budgets fit the 8 s limit", C_.BUDGET_S <= 6.0 and C_.MODEL_BUDGET_S < C_.BUDGET_S)
         finally:
             os.environ.pop("ANTHROPIC_API_KEY", None)
             for k, v in saved.items():

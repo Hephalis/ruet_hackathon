@@ -11,6 +11,8 @@ sudo rsync -a --delete --exclude .venv /tmp/nightwatch-src/ /opt/nightwatch/
 [ -x /opt/nightwatch/.venv/bin/uvicorn ] || sudo python3 -m venv /opt/nightwatch/.venv
 sudo /opt/nightwatch/.venv/bin/pip install -q -r /opt/nightwatch/requirements.txt
 sudo chown -R nightwatch:nightwatch /opt/nightwatch
+sudo install -d -m 700 -o root -g root /etc/nightwatch
+sudo test -f /etc/nightwatch/anthropic_api_key || sudo install -m 600 -o root -g root /dev/null /etc/nightwatch/anthropic_api_key
 sudo cp /opt/nightwatch/deploy/nightwatch.service /etc/systemd/system/nightwatch.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now nightwatch >/dev/null 2>&1

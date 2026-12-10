@@ -1,6 +1,9 @@
 # Replace NW_HOST with the public hostname (e.g. api.example.com).
 {$NW_HOST} {
 	encode gzip
+	request_body {
+		max_size 2MB
+	}
 	reverse_proxy 127.0.0.1:8000 {
 		transport http {
 			keepalive 120s

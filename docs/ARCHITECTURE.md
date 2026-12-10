@@ -164,7 +164,7 @@ Targets: the contest allows 8 s per request. The banking requirement is a hard l
 | Reorder wait | 0 when events arrive in order | One `gap_timeout_ms` (1500 ms in the contest) per request, however many events are missing in front of it |
 | Rule evaluation and features | CPU, in memory; one scan of the night's history per feature read | Grows with history length times features read |
 | Ledger update, store answer | Integer arithmetic, dictionary writes | Microseconds |
-| Ruleset compilation | Only on `SESSION_START` and `RULES_UPDATE`. Parser: milliseconds. Claude fallback: network | Capped at 5 s for the whole ruleset, 4.5 s per model call |
+| Ruleset compilation | Only on `SESSION_START` and `RULES_UPDATE`. Parser: milliseconds. Claude fallback: network | Capped at 6 s for the whole ruleset, 5.5 s per model call |
 
 Measured locally, in process, without network or TLS, on a laptop CPU (Intel i5-8265U): a night of 600 events, a two-rule ruleset reading four facts, events sent one at a time. Per `/decide` call: median 0.9 ms, 99th percentile 2.3 ms, maximum 4.2 ms. This has not been measured on the deployment VM.
 

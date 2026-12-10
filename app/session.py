@@ -10,6 +10,7 @@ import logging
 import time
 from collections import defaultdict
 
+from . import llm_guard as guard
 from .compiler import CompilationFailed, compiler
 from .keywords import MONEY, MONEY_IN
 from .rules import DHAKA, REPORTABLE, FactResolver, MISSING, eval_cond, facts_read, parse_ts
@@ -173,6 +174,7 @@ class Session:
 
     async def _load_rules(self, ruleset: dict, keep_previous: bool):
         try:
+            guard.current_night.set(self.id)  # per-night model-call limit
             self.ruleset = await compiler.compile_ruleset(ruleset)
             return 200, dict(ACK)
         except CompilationFailed:

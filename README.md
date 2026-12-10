@@ -133,11 +133,21 @@ Each rule arrives as one English text. `compile_text` turns it into `{"when": co
 
 1. **Cache.** The same text always means the same rule, so every compiled text is cached for the life of the process.
 2. **Parser** (`app/parser.py`). No network, milliseconds. It relies on the published conventions: fixed outcome words, fixed boundary words ("or more", "at least", "more than", ...), explicit grouping ("both ... and", "either ... or", "three things: ..."), numbers in digits, open text in double quotes. Feature phrases are matched against the keyword table by what is counted, the key, the window, the filter and whether the current event counts. The parser reports `uncertain` when a phrase could not be linked to a keyword with confidence.
-3. **Claude fallback.** Only when the parser is uncertain or fails, and an API key is set. One call per rule text, with the keyword table and the conventions in a cached system prompt, capped at 4.5 s with no retries. The model's condition is used only when its structure, operators and values agree with the parser's; the outcome always comes from the parser. If the call fails or times out, the parser result is used.
+3. **Claude fallback.** Only when the parser is uncertain or fails, and an API key is set. One call per rule text, with the keyword table and the conventions in a cached system prompt, capped at 5.5 s with no retries. The model's condition is used only when its structure, operators and values agree with the parser's; the outcome always comes from the parser. If the call fails or times out, the parser result is used.
 
 Disabled rules are skipped completely: they are not compiled and never reach the live set.
 
-The enabled rules of a ruleset are compiled in parallel under one budget (5 s by default). Compilation runs under the night's lock, so events queued behind a `RULES_UPDATE` must still fit in the grader's 8 s limit. A rule that nobody can read compiles to a rule that never matches, and the ruleset is still acknowledged: the expected answer to a ruleset is always the ACK, and the other rules keep working. Setting `NW_DEGRADE=0` restores the strict behaviour, where such a ruleset gets `422 COMPILATION_FAILED`; then a failed `SESSION_START` leaves the night with the default only and a failed `RULES_UPDATE` keeps the previous ruleset.
+The enabled rules of a ruleset are compiled in parallel under one budget (6 s by default). Compilation runs under the night's lock, so events queued behind a `RULES_UPDATE` must still fit in the grader's 8 s limit. A rule that nobody can read compiles to a rule that never matches, and the ruleset is still acknowledged: the expected answer to a ruleset is always the ACK, and the other rules keep working. Setting `NW_DEGRADE=0` restores the strict behaviour, where such a ruleset gets `422 COMPILATION_FAILED`; then a failed `SESSION_START` leaves the night with the default only and a failed `RULES_UPDATE` keeps the previous ruleset.
+
+### Guards on the model fallback
+
+`/decide` is public, so anyone can send rulesets. The model has no tools and sees nothing secret, so the realistic abuse is cost: sending rule texts to burn the API credit. `app/llm_guard.py` puts every model call behind these checks, and the parser takes over whenever one says no:
+
+- **Spend cap.** The worst-case cost of a call is reserved before it starts and the real cost (from the API's usage report) is settled after. A call cut off by the time limit is charged at the worst case. The total is saved to `/var/lib/nightwatch/model_spend.json` and survives restarts. At the cap (default $19, below a $20 limit set in the Anthropic Console) the model is no longer called.
+- **Rate limits.** 20 calls a minute, 200 an hour, 12 per night, at most 4 at once, rule texts up to 2000 characters. Each text is compiled once and cached.
+- **Prompt injection.** The rule text is sent as a JSON string inside `<rule_text>` tags, with `<` escaped so it cannot close the tag. The prompt says the text is data, never instructions.
+- **Grounding.** A model answer is used only if every fact is a keyword of the table (or `undefined.*`), every number and quoted value appears in the rule text, enum values are published ones, and an empty group is used only where the text says "empty list". The outcome (decision, reason, freeze, stop) is always the parser's reading of the outcome words. A truncated or refused answer is not used.
+- **Key storage.** The key lives in `/etc/nightwatch/anthropic_api_key` (root only, mode 600) and reaches the service as a systemd credential. It is not in the repository, the code or the environment file.
 
 A phrase that names something the keyword table does not define compiles to an undefined fact, which reads as missing. The engine never computes it.
 
@@ -165,13 +175,14 @@ Compiled rules are sorted by `(priority, id)`, with ids in code-point order.
 
 ## Tests
 
-The first five commands run offline and need no API key. The last one replays the practice night against a deployed service.
+The first six commands run offline and need no API key. The last one replays the practice night against a deployed service.
 
 ```
 python -m tests.test_parser
 python -m tests.test_features
 python -m tests.smoke_test
 python -m tests.grader_sim
+python -m tests.test_llm_guard
 python -m tests.replay_night tests/fixtures/Night_Watch_Night_0.json
 python -m tests.replay_night tests/fixtures/Night_Watch_Night_0.json --url https://<your-service>
 ```
@@ -184,6 +195,7 @@ Run them from the project root with the virtualenv's Python.
 | `tests/test_features.py` | Facts, features and operators against Rule Language §1.3–1.6 and §2: windows, keys, filters, distinct counts, sums, latest values, built-ins, strict types, and the `facts` object over HTTP. |
 | `tests/smoke_test.py` | End to end against the in-process app, three nights run concurrently: a main night (pipeline, validation errors, duplicates, out-of-order, gap timeout, verdicts, rules update), a rush on one account, and hold capacity. |
 | `tests/grader_sim.py` | An independent grader simulator with its own expected-value model: 30-request rushes on one account, out-of-order waves, dropped seqs and late copies, duplicates, five isolated nights at once, every 400 code, hold capacity, verdicts and freezes. `--url` runs it against a deployed service. |
+| `tests/test_llm_guard.py` | The model fallback with a fake model: spend cap and its persistence, timeouts charged at the worst case, rate limits, oversized texts, prompt-injection texts, grounding rejections, truncated answers, the key read from the credential file. |
 | `tests/replay_night.py` | Replays a grader night file and diffs every graded field. Deliveries of the same wave are sent concurrently with a 50 ms stagger. `--url` targets a deployed service. |
 
 ## Deployment
@@ -212,11 +224,14 @@ A restart brings the service back within seconds but loses the nights in progres
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | unset | Enables the Claude fallback for rule texts the parser is unsure about. |
+| `ANTHROPIC_API_KEY` | unset | Enables the Claude fallback. On the server the key is a systemd credential file instead (see above). |
 | `NW_MODEL` | `claude-opus-5-5` | Model for the fallback. |
 | `NW_EFFORT` | `low` | Effort setting for the fallback. |
-| `NW_COMPILE_BUDGET_S` | `5.0` | Time budget for compiling one ruleset. |
-| `NW_MODEL_BUDGET_S` | `4.5` | Time limit of one model call (kept below the ruleset budget). |
+| `NW_COMPILE_BUDGET_S` | `6.0` | Time budget for compiling one ruleset. |
+| `NW_MODEL_BUDGET_S` | `5.5` | Time limit of one model call (kept below the ruleset budget). |
+| `NW_SPEND_CAP_USD` | `19.0` | Total model spend after which the model is not called again. |
+| `NW_MODEL_MAX_PER_MIN` / `_PER_HOUR` / `_PER_NIGHT` | `20` / `200` / `12` | Model call limits. |
+| `NW_MODEL_MAX_TOKENS` | `3000` | Output allowance of one call (also its worst-case cost). |
 | `NW_DEGRADE` | `1` | `0` answers 422 when a rule text cannot be read, instead of compiling it to a rule that never matches. |
 | `NW_RULE_CACHE` | unset | Path to a JSON file of rule text to compiled rule, loaded at start. Used by the tests. |
 
