@@ -1,0 +1,21 @@
+[Unit]
+Description=Night Watch fraud rule engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=nightwatch
+Group=nightwatch
+WorkingDirectory=/opt/nightwatch
+EnvironmentFile=-/etc/nightwatch.env
+ExecStart=/opt/nightwatch/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-access-log --timeout-keep-alive 75
+Restart=always
+RestartSec=1
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
