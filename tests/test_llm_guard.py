@@ -55,7 +55,7 @@ def fresh(reply, cap=19.0, **kw):
 
 
 async def main():
-    G.api_key = lambda: "sk-test"  # the compiler asks the guard for the key
+    G.api_key = lambda: "placeholder-not-a-key"  # the compiler asks the guard for the key
 
     # 1. a grounded answer is used; the outcome is the parser's reading of the outcome words
     rc, fake = fresh(GOOD)
@@ -203,10 +203,10 @@ async def main():
     real = importlib.reload(G)
     d = tempfile.mkdtemp()
     with open(os.path.join(d, "anthropic_api_key"), "w") as fh:
-        fh.write("ANTHROPIC_API_KEY=sk-ant-test-123\n")
+        fh.write("ANTHROPIC_API_KEY=placeholder-not-a-key\n")
     saved_env = {k: os.environ.pop(k, None) for k in ("ANTHROPIC_API_KEY", "CREDENTIALS_DIRECTORY")}
     os.environ["CREDENTIALS_DIRECTORY"] = d
-    check("key from credential file", real.api_key() == "sk-ant-test-123")
+    check("key from credential file", real.api_key() == "placeholder-not-a-key")
     open(os.path.join(d, "anthropic_api_key"), "w").close()
     check("empty credential file means no key", real.api_key() is None)
     os.environ.pop("CREDENTIALS_DIRECTORY")
