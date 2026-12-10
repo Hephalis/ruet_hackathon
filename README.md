@@ -196,6 +196,7 @@ client --HTTPS--> Caddy (automatic Let's Encrypt certificate) --> uvicorn on 127
 
 - `deploy/nightwatch.service`: systemd unit. Runs uvicorn as a system user with no login, bound to loopback, `Restart=always`, `RestartSec=1`. Optional environment (API key, `NW_*` settings) is read from `/etc/nightwatch.env`.
 - `deploy/Caddyfile`: reverse proxy to `127.0.0.1:8000`. The public hostname comes from the `NW_HOST` environment variable.
+- `deploy/watchdog.sh`: run every minute from cron. It restarts the service only when `/health` fails three times in a row, which covers a hung process; systemd already covers a crash.
 - `deploy/deploy.sh <ssh-target> <ssh-key>`: copies the source to `/opt/nightwatch`, creates the virtualenv, installs requirements, installs the unit and restarts the service.
 
 A `Dockerfile` is included for hosts that run containers:
