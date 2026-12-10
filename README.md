@@ -5,11 +5,10 @@ A real-time fraud rule engine for the RUET CSE Fest 2K27 Byte City AI Hackathon 
 Team Hephalis:
 
 - Md. Monjurul Hasan Bhuiyan (Sohan), [@sO-Ohan](https://github.com/sO-Ohan)
-- Akid, [@akidhossainnion](https://github.com/akidhossainnion)
 - Azmyeen Nahian, [@AzmyeenNahian](https://github.com/AzmyeenNahian)
 - Darpan, [@Darpan-lab](https://github.com/Darpan-lab)
 
-The service receives every event of a simulated banking night on one HTTP route and returns the one correct decision for it. It puts events back in order, keeps balances, holds and freezes for the night, turns the risk desk's English rule texts into exact rules, and evaluates them against the night's history.
+The service receives every event of a simulated banking night on one HTTP route and returns the one correct decision for it. It restores the order of the events and keeps balances, holds and freezes for the night. It compiles the risk desk's English rule texts into exact rules and evaluates them against the night's history.
 
 - Python 3.11+, FastAPI, uvicorn. One process, one worker.
 - All state for a night lives in memory. No database.
@@ -18,6 +17,24 @@ The service receives every event of a simulated banking night on one HTTP route 
 Live service: **https://ruethackathon.hephalis.com** (`GET /health`, `POST /decide`).
 
 The production-banking view (how this maps to a real bank, latency budget, durable storage) is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## How we built it
+
+All work happened on 10 December 2026, inside the contest window (times are BST). The commit history follows the same steps.
+
+| Time | Step |
+|---|---|
+| 18:00 | Problem statement, rule language and Night 0 released. |
+| 18:58 | First build: the service, the English rule parser and compiler, and the ordered ledger. Night 0 replays 7/7. |
+| 19:55 | Deployed on the VM: systemd unit, Caddy, deploy script. |
+| 20:00 to 20:16 | Four review passes in parallel, each run as a Claude Fable 5.2 agent and checked by the team: the pipeline (gap timeout fix, malformed bodies), facts and features (`tests/test_features.py`, 329 checks), a parser stress test (264 parser checks; a tokenizer bug and about 12 unmapped fields fixed) and an independent grader simulator (`tests/grader_sim.py`, 1,362 checks). |
+| 20:18 | Health watchdog. |
+| 20:33 | Claude fallback put behind a spend cap, rate limits and a grounding check. |
+| 20:36 | Domain `ruethackathon.hephalis.com`: DNS, cloud firewall, iptables and Caddy. |
+| 20:44 to 20:48 | Security review of the fallback (Fable 5.2 agent): three fixes from the reviewer, four more after it; `tests/test_llm_guard.py` 35/35. |
+| 20:55 | Live test on the server: the fallback compiled a rule the parser could not, the matching transfer was held, cost $0.047. |
+| 20:59 | Rulebook check: tech stack, AI tools and credits added; the deployed files compared against the commit, byte for byte. |
+| 21:10 | Documentation edited for plain language. |
 
 ## Tech stack
 
@@ -30,7 +47,7 @@ The production-banking view (how this maps to a real bank, latency budget, durab
 
 The rulebook asks every team to list its AI tools. We used:
 
-- **Claude Code** (Anthropic) as an AI coding assistant during the event. The main session ran on Claude Opus 5.5. Claude Fable 5.2 ran the review agents (pipeline, facts and features, parser stress tests, grader simulator, security review of the model fallback). Claude Haiku 5.5 handled a small repository admin task. Every change was reviewed, tested against the spec and the Night 0 replay, and deployed by the team, and each member can walk through the code.
+- **Claude Code** (Anthropic) as an AI coding assistant during the event. The main session ran on Claude Opus 5.5. Claude Fable 5.2 ran the review agents (pipeline, facts and features, parser stress tests, grader simulator, security review of the model fallback). Claude Haiku 5.5 handled a small repository admin task. The team reviewed every change, tested it against the spec and the Night 0 replay, and deployed it. Each member can walk through the code.
 - **Claude API at runtime**: `claude-opus-5-5` is called only when the deterministic parser is unsure about a rule text, behind the guards described in "Guards on the model fallback". The parser alone handles every rule text it is sure about.
 
 ## Credits
@@ -119,7 +136,7 @@ Each night has a `next_seq` counter and a buffer of waiting requests.
 
 - A request whose seq is `next_seq` is processed at once.
 - A request for a later seq is parked on a future. Its HTTP response is sent when its turn comes.
-- A parked request waits `config.gap_timeout_ms` for its missing predecessors, counted from its own arrival. If it is still parked when that time is up, every seq still missing below it is given up in one step and the night continues from there, in order.
+- A parked request waits `config.gap_timeout_ms` for its missing predecessors, counted from its own arrival. If it is still parked when that time is up, every seq still missing below it is given up in one step. The night then continues from there, in order.
 - A late copy of a given-up seq gets `409 STALE_SEQ`.
 - However many events are lost in front of a request, it waits one gap timeout at most. The wait is also capped at 6 s, below the grader's 8 s HTTP limit.
 - Processing runs in a detached task, so a client that disconnects does not stop the night.
@@ -154,21 +171,21 @@ The pipeline for a money event, in order: money in; frozen account; funds; rule 
 Each rule arrives as one English text. `compile_text` turns it into `{"when": condition, "then": {decision, reason, freeze}, "stop": bool}`:
 
 1. **Cache.** The same text always means the same rule, so every compiled text is cached for the life of the process.
-2. **Parser** (`app/parser.py`). No network, milliseconds. It relies on the published conventions: fixed outcome words, fixed boundary words ("or more", "at least", "more than", ...), explicit grouping ("both ... and", "either ... or", "three things: ..."), numbers in digits, open text in double quotes. Feature phrases are matched against the keyword table by what is counted, the key, the window, the filter and whether the current event counts. The parser reports `uncertain` when a phrase could not be linked to a keyword with confidence.
+2. **Parser** (`app/parser.py`). It needs no network and runs in milliseconds. It relies on the published conventions: fixed outcome words, fixed boundary words ("or more", "at least", "more than", ...), explicit grouping ("both ... and", "either ... or", "three things: ..."), numbers in digits, open text in double quotes. Feature phrases are matched against the keyword table by what is counted, the key, the window, the filter and whether the current event counts. The parser reports `uncertain` when a phrase could not be linked to a keyword with confidence.
 3. **Claude fallback.** Only when the parser is uncertain or fails, and an API key is set. One call per rule text, with the keyword table and the conventions in a cached system prompt, capped at 5.5 s with no retries. The model's condition is used only when its structure, operators and values agree with the parser's; the outcome always comes from the parser. If the call fails or times out, the parser result is used.
 
 Disabled rules are skipped completely: they are not compiled and never reach the live set.
 
-The enabled rules of a ruleset are compiled in parallel under one budget (6 s by default). Compilation runs under the night's lock, so events queued behind a `RULES_UPDATE` must still fit in the grader's 8 s limit. A rule that nobody can read compiles to a rule that never matches, and the ruleset is still acknowledged: the expected answer to a ruleset is always the ACK, and the other rules keep working. Setting `NW_DEGRADE=0` restores the strict behaviour, where such a ruleset gets `422 COMPILATION_FAILED`; then a failed `SESSION_START` leaves the night with the default only and a failed `RULES_UPDATE` keeps the previous ruleset.
+The enabled rules of a ruleset are compiled in parallel under one budget (6 s by default). Compilation runs under the night's lock, so events queued behind a `RULES_UPDATE` must still fit in the grader's 8 s limit. A rule that nobody can read compiles to a rule that never matches, and the ruleset is still acknowledged. The expected answer to a ruleset is always the ACK, and the other rules keep working. Setting `NW_DEGRADE=0` restores the strict behaviour, where such a ruleset gets `422 COMPILATION_FAILED`. In that mode a failed `SESSION_START` leaves the night with the default only, and a failed `RULES_UPDATE` keeps the previous ruleset.
 
 ### Guards on the model fallback
 
-`/decide` is public, so anyone can send rulesets. The model has no tools and sees nothing secret, so the realistic abuse is cost: sending rule texts to burn the API credit. `app/llm_guard.py` puts every model call behind these checks, and the parser takes over whenever one says no:
+`/decide` is public, so anyone can send rulesets. The model has no tools and sees nothing secret, so the realistic abuse is cost: sending rule texts to use up the API credit. `app/llm_guard.py` puts every model call behind the checks below, and the parser result is used whenever one of them refuses the call:
 
-- **Spend cap.** The worst-case cost of a call (about $0.12) is reserved and written to disk before the call starts, and the real cost (from the API's usage report) is settled after. A call cut off by the time limit is charged at the worst case. The total lives in `/var/lib/nightwatch/model_spend.json` and survives restarts and crashes; if that file cannot be read or written, the model is not called at all. At the cap (default $19, below a $20 limit on the Anthropic workspace) the model is no longer called.
-- **Rate limits.** 10 calls a minute, 60 an hour, 12 per night, 20 an hour per client address (from Caddy's `X-Forwarded-For`), at most 4 at once, rule texts up to 2000 characters. A parser-only result chosen because the model was refused or timed out is reused for 10 minutes only, so nobody can pin a weak compile of a text by sending it while the limits are full. Rule texts over 4000 characters are not parsed at all and never match. Caddy rejects request bodies over 256 KB.
+- **Spend cap.** The worst-case cost of a call (about $0.12) is reserved and written to disk before the call starts. The real cost (from the API's usage report) is settled after. A call cut off by the time limit is charged at the worst case. The total lives in `/var/lib/nightwatch/model_spend.json` and survives restarts and crashes; if that file cannot be read or written, the model is not called at all. At the cap (default $19, below a $20 limit on the Anthropic workspace) the model is no longer called.
+- **Rate limits.** 10 calls a minute, 60 an hour, 12 per night, 20 an hour per client address (from Caddy's `X-Forwarded-For`), at most 4 at once, rule texts up to 2000 characters. A parser-only result chosen because the model was refused or timed out is reused for 10 minutes only. A sender therefore cannot pin a weak compile of a text by sending it while the limits are full. Rule texts over 4000 characters are not parsed at all and never match. Caddy rejects request bodies over 256 KB.
 - **Prompt injection.** The rule text is sent as a JSON string inside `<rule_text>` tags, with `<` escaped so it cannot close the tag. The prompt says the text is data, never instructions.
-- **Grounding, both ways.** A model answer is used only if every fact is a keyword of the table (or `undefined.*`), every number and quoted value in the answer appears in the rule text, enum values are published ones, and an empty group is used only where the text says "empty list". In the other direction, every number, quoted value and written enum ("by RTGS") of the text must be used by the answer, so an answer that drops a clause is not trusted. None of the 243 verified test wordings is rejected by this check. The outcome (decision, reason, freeze, stop) is always the parser's reading of the outcome words. A truncated or refused answer is not used.
+- **Grounding, both ways.** A model answer is used only if every fact is a keyword of the table (or `undefined.*`) and every number and quoted value in the answer appears in the rule text. Enum values must also be published ones, and an empty group is accepted only where the text says "empty list". In the other direction, the answer must use every number, quoted value and written enum ("by RTGS") of the text. An answer that drops a clause is therefore not trusted. None of the 243 verified test wordings is rejected by this check. The outcome (decision, reason, freeze, stop) is always the parser's reading of the outcome words. A truncated or refused answer is not used.
 - **Key storage.** The key lives in `/etc/nightwatch/anthropic_api_key` (root only, mode 600) and reaches the service as a systemd credential. It is not in the repository, the code or the environment file.
 
 A phrase that names something the keyword table does not define compiles to an undefined fact, which reads as missing. The engine never computes it.
@@ -184,7 +201,7 @@ Compiled rules are sorted by `(priority, id)`, with ids in code-point order.
 - Facts come in three kinds:
   - `event.<path>`: a field of the current event.
   - Built-ins: `account.balance`, `txn.hour`, `txn.geo_is_home`, `txn.amount_pct_of_monthly_avg`, `counterparty.is_new`, `counterparty.first_seen_days`, `counterparty.confirmed_fraud`, `counterparty.mins_since_beneficiary_add`.
-  - Features `f.<name>`: defined as data in `app/keywords.py`. Each has an aggregate (count, distinct, sum, max, latest, minutes since), the event types that count, the key shared with the current event (account, customer, card, device or payee account), a window in minutes, an optional filter, and whether the current event counts.
+  - Features `f.<name>`: defined as data in `app/keywords.py`. Each has an aggregate (count, distinct, sum, max, latest, minutes since) and the event types that count. It also has the key shared with the current event (account, customer, card, device or payee account), a window in minutes, an optional filter, and whether the current event counts.
 - Features are computed from the night's history: every valid, non-duplicate event already processed, whatever decision it got and whatever ruleset was live. A rule added mid-night therefore sees everything that happened before it.
 - Windows include both ends: `ts` in `[t - W, t]`. Minutes since are whole minutes, rounded down.
 - The `facts` object of a response carries every built-in and feature that an enabled rule of the live ruleset reads, with `null` for a missing value. `event.*` fields, disabled rules' facts and names outside the keyword table are not echoed.
@@ -262,10 +279,10 @@ A restart brings the service back within seconds but loses the nights in progres
 
 1. **State in memory, one process.** A decision reads and writes the balance, the holds, the freeze set and the history. With one writer per night and no I/O on the decision path, there is nothing to race and nothing to time out. The cost is that state does not survive a restart.
 2. **One lock per night, not per account.** The contest orders events per night by seq, so the night is the unit of serialisation. This is stricter than a per-account lock and gives the same balances.
-3. **Parser first, model second.** The desk's conventions make every text unambiguous, so a parser gives the same answer every time, in milliseconds, with no network dependency during the 48-hour evaluation. The model is a fallback for wording the parser does not recognise.
+3. **Parser first, model second.** The desk's conventions give each text that follows them one reading, so a parser returns the same answer every time, in milliseconds. It has no network dependency during the 48-hour evaluation. The model is a fallback for wording the parser does not recognise.
 4. **The keyword table is data.** Adding a feature is one line in `app/keywords.py`. The evaluator has no per-feature code.
 5. **Missing is a value, not an error.** A sentinel marks a missing fact. Every leaf on a missing fact is false (except `is_missing`), so no condition can raise.
-6. **Nothing beyond the rule text.** The engine has no fraud checks of its own. The Rule Language states that adding checks makes the answers wrong.
+6. **Nothing beyond the rule text.** The engine has no fraud checks of its own. The Rule Language states that adding checks makes the answers wrong (RL §1.6).
 
 ## Assumptions
 
@@ -283,5 +300,5 @@ Points the documents do not settle, and what the code does:
 
 - A process restart loses every night in progress. Later events of those nights get `400 UNKNOWN_SESSION`.
 - One worker, one machine. There is no horizontal scaling and no standby.
-- Each feature is computed by scanning the night's history. That is fast for nights of a few hundred events; a long-running stream would need per-key window indexes.
+- Each feature is computed by scanning the night's history. That is fast for nights of a few hundred events (measured in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), section 6). A long-running stream would need per-key window indexes.
 - The Claude fallback depends on an external API. If it is unreachable and the parser cannot read a rule, that rule never matches until the desk sends it again in other words.

@@ -6,7 +6,7 @@ This document explains how the contest engine is built and how each part would m
 - **Expressed as rules**: bank controls that need no code, because the desk can say them in the rule language.
 - **Production only**: what a bank would add. None of it is implemented here.
 
-The contest sets one hard constraint. It forbids logic beyond the rule text: "Adding fraud checks of your own, however sensible, makes your answers wrong" (Rule Language §1.6), and a fact the keyword table does not define must be read as missing, never computed. So the engine contains no fraud knowledge of its own. Every control below enters as a rule text or as data.
+The contest sets one hard constraint. It forbids logic beyond the rule text: "Adding fraud checks of your own, however sensible, makes your answers wrong" (Rule Language §1.6). A fact the keyword table does not define must be read as missing, never computed. The engine therefore contains no fraud knowledge of its own. Every control below enters as a rule text or as data.
 
 ## 1. Request path
 
@@ -65,7 +65,7 @@ Everything from the reorder buffer to the stored answer runs in one process with
 
 Static and dynamic rules use the same language. A static rule compares fields of the current event with fixed values. A dynamic rule also reads a feature of the night's history. Both are replaced the same way.
 
-Examples in the desk's wording. Each text below was run through `app/parser.py` and compiles to the condition shown:
+The examples below use the desk's wording. We ran each text through `app/parser.py`, and it compiles to the condition shown:
 
 | Control | Rule text | Compiled condition |
 |---|---|---|
@@ -79,7 +79,7 @@ The thresholds and list entries are placeholders, not regulatory values.
 
 What does not fit:
 
-- **Sanction screening at bank scale.** Real lists have thousands of entries and need fuzzy name matching. Here a list is spoken inside a rule text and matched exactly. In production the list would live in a screening service and reach the engine as one fact (for example a boolean "sanction hit"), which means a new keyword.
+- **Sanction screening at bank scale.** Real lists have thousands of entries and need fuzzy name matching. Here a list is spoken inside a rule text and matched exactly. In production the list would live in a screening service and reach the engine as one fact (for example a boolean "sanction hit"). That fact would need a new keyword.
 - **Calendar-day limits.** The keyword table only has windows in minutes within one night. A daily or monthly limit needs a new keyword backed by the core banking ledger.
 - **Reason codes.** The contest has five fraud families and `NONE`. A sanction decline has no code of its own.
 
@@ -99,13 +99,13 @@ Each feature is one line of data in `app/keywords.py`: aggregate (count, distinc
 
 The customer's longer-term baseline arrives on each event in the customer block: `avg_monthly_out`, `last_active_days`, `account_age_days`, `home_geo`, `segment`, `age_band`. Built-in facts compare the current event with it: `txn.amount_pct_of_monthly_avg`, `txn.geo_is_home`, `txn.hour`.
 
-Production only: the baseline would come from a profile store that a batch job rebuilds from the core banking history (30 and 90 day spend, usual hours, usual payees, usual devices). The engine would read it as facts. A model score, if the bank uses one, would enter the same way: as one more fact a rule can compare with a threshold, so the decision stays explainable by rule id.
+Production only: the baseline would come from a profile store that a batch job rebuilds from the core banking history (30 and 90 day spend, usual hours, usual payees, usual devices). The engine would read it as facts. A model score, if the bank uses one, would enter the same way, as one more fact a rule can compare with a threshold. The decision would then stay explainable by rule id.
 
 ## 4. Authentication: passkeys instead of SMS OTP
 
 The engine does not authenticate anyone. It consumes authentication events and lets rules read them.
 
-Why SMS OTP is the weak point: the code goes to the SIM, so after a SIM swap the attacker receives it. A fake login page can also collect it.
+SMS OTP is the weak point because the code goes to the SIM, so after a SIM swap the attacker receives it. A fake login page can also collect it.
 
 Passkeys (FIDO2/WebAuthn) remove both paths:
 
@@ -114,7 +114,7 @@ Passkeys (FIDO2/WebAuthn) remove both paths:
 - The key is bound to the bank's real domain, so a fake site cannot obtain a valid signature.
 - The phone number is no longer a credential, so a SIM swap alone gives no access.
 
-What remains is recovery ("I lost my phone, register a new passkey"), a stolen unlocked phone, and a real customer who is talked into approving a payment. Those are fraud-rule problems, and this is where the events come in:
+What remains is recovery ("I lost my phone, register a new passkey"), a stolen unlocked phone, and a real customer who is talked into approving a payment. Those are problems for fraud rules, which read the following events:
 
 | Event | Fact a rule reads | Use |
 |---|---|---|
@@ -124,13 +124,13 @@ What remains is recovery ("I lost my phone, register a new passkey"), a stolen u
 | `LOGIN` (failed) | `f.failed_logins_*`, `f.dev_fail_30m` | Guessing before a takeover |
 | `BENEFICIARY_ADD` | `counterparty.mins_since_beneficiary_add` | A payee added minutes before a large transfer |
 
-These events are acknowledged with a plain ACK and kept in the history. They cost nothing when they arrive and become evidence when a money event follows.
+These events are acknowledged with a plain ACK and kept in the history. No rule is evaluated when they arrive. Rules read them later, when a money event follows.
 
-Production only: passkey enrolment and recovery would be events of their own, carrying the passkey id and whether the device is new, with keywords such as "minutes since passkey enrolment". A recent SIM swap should delay or block recovery. SMS OTP should be removed as a fallback, or a reset by that method should be treated as a risk signal, which `f.last_reset_method` already allows.
+Production only: passkey enrolment and recovery would be events of their own. They would carry the passkey id and whether the device is new, with keywords such as "minutes since passkey enrolment". A recent SIM swap should delay or block recovery. SMS OTP should be removed as a fallback, or a reset by that method should be treated as a risk signal, which `f.last_reset_method` already allows.
 
 ## 5. Card traffic: ISO 8583 response codes
 
-ATM and POS authorisations travel as ISO 8583 messages. In production an adapter would sit between the card switch and the engine: it turns an authorisation request into a `CARD_TXN` event and turns the decision into the response code (field 39). The adapter is not built. The mapping would be:
+ATM and POS authorisations travel as ISO 8583 messages. In production an adapter would sit between the card switch and the engine. It would turn an authorisation request into a `CARD_TXN` event and the decision into the response code (field 39). The adapter is not built. The mapping would be:
 
 | Engine result | Response code | Meaning |
 |---|---|---|
@@ -148,14 +148,14 @@ ATM and POS authorisations travel as ISO 8583 messages. In production an adapter
 Notes:
 
 - These are the two-digit codes of the 1987 edition, which is still widely deployed. The 1993 and 2003 editions carry the same meanings as longer action codes. The final table must be taken from the interface specification of the switch in use.
-- A card authorisation cannot wait for an analyst. HOLD therefore becomes a decline or a referral at the terminal, plus a case for the analyst. For account transfers (NPSB, BEFTN, RTGS, MFS) HOLD maps naturally: the payment is queued and the funds are earmarked, which is what the engine's reservation does.
+- A card authorisation cannot wait for an analyst. HOLD therefore becomes a decline or a referral at the terminal, plus a case for the analyst. For account transfers (NPSB, BEFTN, RTGS, MFS) HOLD maps directly: the payment is queued and the funds are earmarked, which is what the engine's reservation does.
 - A FREEZE action corresponds to a card or account block in the card management system.
 - Repeat messages from the switch map to the engine's duplicate handling: same identity, same payload, same answer.
 - Reversals are not modelled in the contest.
 
 ## 6. Latency budget
 
-Targets: the contest allows 8 s per request. The banking requirement is a hard limit of 10 s and a goal of 1 s.
+The contest allows 8 s per request. The banking requirement is a hard limit of 10 s and a goal of 1 s.
 
 | Step | Cost | Bound |
 |---|---|---|
@@ -166,7 +166,7 @@ Targets: the contest allows 8 s per request. The banking requirement is a hard l
 | Ledger update, store answer | Integer arithmetic, dictionary writes | Microseconds |
 | Ruleset compilation | Only on `SESSION_START` and `RULES_UPDATE`. Parser: milliseconds. Claude fallback: network | Capped at 6 s for the whole ruleset, 5.5 s per model call |
 
-Measured locally, in process, without network or TLS, on a laptop CPU (Intel i5-8265U): a night of 600 events, a two-rule ruleset reading four facts, events sent one at a time. Per `/decide` call: median 0.9 ms, 99th percentile 2.3 ms, maximum 4.2 ms. This has not been measured on the deployment VM.
+We measured the engine locally, in process, without network or TLS, on a laptop CPU (Intel i5-8265U). The workload was a night of 600 events and a two-rule ruleset reading four facts, with events sent one at a time. Per `/decide` call, the median was 0.9 ms, the 99th percentile 2.3 ms and the maximum 4.2 ms. We have not measured this on the deployment VM.
 
 Two cases go past 1 s by design:
 
@@ -190,12 +190,12 @@ What it costs:
 - A restart loses the nights in progress. systemd brings the process back in about a second, but the state is gone and later events of those nights are answered `UNKNOWN_SESSION`.
 - One process on one machine. No standby and no scaling out.
 
-This is acceptable for a contest night. It is not acceptable for a bank.
+This is acceptable for a contest night but not for a bank.
 
 **Production only.** The same engine would keep its in-memory state as a cache in front of durable storage:
 
 1. **Append-only event journal.** Every accepted event and its decision is written and replicated before the response is released. The engine is deterministic: the same events in the same order give the same answers. Replaying the journal therefore rebuilds balances, holds, freezes and features exactly. `tests/replay_night.py` exercises this property against the practice night. The compiled form of each ruleset is journalled as well, so a replay never depends on a model call.
-2. **Replicated system of record for money.** Balances and holds belong in the core banking database with synchronous replication, so an acknowledged debit survives the loss of the primary: Oracle Data Guard with synchronous redo transport, or PostgreSQL synchronous replication. Updates take a row lock per account, which plays the role of the engine's per-night lock.
+2. **Replicated system of record for money.** Balances and holds belong in the core banking database with synchronous replication, so an acknowledged debit survives the loss of the primary. Two options are Oracle Data Guard with synchronous redo transport and PostgreSQL synchronous replication. Updates take a row lock per account, which plays the role of the engine's per-night lock.
 3. **Idempotency table.** A unique key on the message identity with the stored response, in the same transaction as the ledger update. This is the durable form of the engine's answer store.
 4. **Partitioning.** One writer per partition of accounts instead of one process for everything. Features keyed by device or payee cross partitions and need a shared feature store or an agreed routing rule.
 5. **Standby engine.** A second instance follows the journal and takes over on failure.
