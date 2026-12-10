@@ -4,9 +4,10 @@ A real-time fraud rule engine for the RUET CSE Fest 2K27 Byte City AI Hackathon 
 
 Team Hephalis:
 
-- Md. Monjurul Hasan Bhuiyan (Sohan), [@sO-Ohan](https://github.com/sO-Ohan)
+- Md. Monjurul Hasan Bhuiyan (Sohan), team lead, [@sO-Ohan](https://github.com/sO-Ohan)
 - Azmyeen Nahian, [@AzmyeenNahian](https://github.com/AzmyeenNahian)
-- Darpan, [@Darpan-lab](https://github.com/Darpan-lab)
+- Rasheed Kabir Darpan, [@Darpan-lab](https://github.com/Darpan-lab)
+- Jarif Bin Jalal, [@JB-Jarif](https://github.com/JB-Jarif)
 
 The service receives every event of a simulated banking night on one HTTP route and returns the one correct decision for it. It restores the order of the events and keeps balances, holds and freezes for the night. It compiles the risk desk's English rule texts into exact rules and evaluates them against the night's history.
 
