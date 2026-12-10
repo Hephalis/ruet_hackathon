@@ -38,7 +38,17 @@ async def lifespan(_app):
     task.cancel()
 
 
-app = FastAPI(title="Night Watch reference", lifespan=lifespan)
+app = FastAPI(title="Night Watch", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.get("/")
+async def index():
+    return {
+        "service": "Night Watch: real-time fraud rule engine (RUET CSE Fest 2K27, Byte City AI Hackathon)",
+        "status": "ok",
+        "endpoints": {"GET /health": "liveness", "POST /decide": "one event in, one decision out"},
+        "source": "https://github.com/Hephalis/ruet_hackathon",
+    }
 
 
 @app.get("/health")
