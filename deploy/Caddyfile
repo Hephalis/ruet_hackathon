@@ -1,13 +1,12 @@
-# Replace NW_HOST with the public hostname (e.g. api.example.com).
-{$NW_HOST} {
+# Caddy in front of the service: automatic Let's Encrypt HTTPS, reverse proxy to uvicorn on loopback.
+{
+	acme_ca https://acme-v02.api.letsencrypt.org/directory
+}
+
+ruethackathon.hephalis.com {
 	encode gzip
 	request_body {
 		max_size 2MB
 	}
-	reverse_proxy 127.0.0.1:8000 {
-		transport http {
-			keepalive 120s
-			keepalive_idle_conns 256
-		}
-	}
+	reverse_proxy 127.0.0.1:8000
 }
